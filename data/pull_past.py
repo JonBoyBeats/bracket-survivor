@@ -87,8 +87,19 @@ def find_key(x, key):
 def pull(contest):
     cache = HERE / "past" / ".cache" / contest
     record = cached(cache / "contest.json", lambda: call(f"{API}/contests-service/api/contests/{contest}"))
-    slates = max((l for l in lists_of_dicts(record) if all("start_date" in s and "id" in s for s in l)),
-                 key=len, default=None)
+    # The slates are the list held under "slates". A slate's games also carry an id and a start
+    # date, and there are more of them, so "the longest list" picks games (survivor-repo D314).
+    def under(x, key, found):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k == key and isinstance(v, list) and v and all(isinstance(i, dict) and "id" in i for i in v):
+                    found.append(v)
+                under(v, key, found)
+        elif isinstance(x, list):
+            for i in x:
+                under(i, key, found)
+        return found
+    slates = max(under(record, "slates", []), key=len, default=None)
     if not slates:
         sys.exit(f"{contest}: no slates found in the contest record")
     slates = sorted(slates, key=lambda s: s["start_date"])
@@ -98,13 +109,15 @@ def pull(contest):
     while True:
         url = (f"{API}/leaderboards-service/api/contests/{contest}/slates/{slates[-1]['id']}"
                f"?limit={PAGE}&offset={offset}&followingOnly=false")
-        page = cached(cache / f"board_{offset}.json", lambda: call(url))
+        page = cached(cache / f"board_{slates[-1]['id']}_{offset}.json", lambda: call(url))
         rows = max(lists_of_dicts(page), key=len, default=[])
         ids += [r.get("entryId") or r.get("id") for r in rows]
         if len(rows) < PAGE:
             break
         offset += PAGE
     ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        sys.exit(f"{contest}: the leaderboard for slate {slates[-1].get('name')!r} came back empty; nothing saved")
 
     def picks_for(batch):
         key = hashlib.sha1(",".join(map(str, batch)).encode()).hexdigest()[:16]
