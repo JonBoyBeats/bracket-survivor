@@ -45,6 +45,12 @@ def call(url, body=None):
             if e.code == 403:
                 sys.exit("403: Splash refused this address. Run from your own machine with any VPN off.")
             sys.exit(f"HTTP {e.code} from {url}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:   # dropped connection
+            if attempt == 4:
+                sys.exit(f"The connection to Splash kept dropping ({e}). Run the same command again; "
+                         "it resumes from the cache.")
+            time.sleep(wait * 10)
+            wait *= 2
 
 
 def cached(path, fetch):
