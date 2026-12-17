@@ -15,7 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 API = "https://api.splashsports.com"
 PAGE = 150                      # the leaderboard refuses a larger limit
-LOSS = {"lost", "loss", "incorrect", "l"}
+LOSS = {"lost", "loss"}
 TOKEN = None
 
 
@@ -111,7 +111,7 @@ def pull(contest):
         got = cached(cache / f"picks_{key}.json",
                      lambda: call(f"{API}/contests-service/api/team-picks", {"entryIds": batch}))
         got = got.get("teams", got) if isinstance(got, dict) else {}
-        return {k: v for k, v in got.items() if isinstance(v, dict)}
+        return {k: v for k, v in got.items() if isinstance(v, dict) and "slates" in v}
 
     records = {}
     for i in range(0, len(ids), 100):
@@ -131,11 +131,19 @@ def pull(contest):
         for sid, s in (rec.get("slates") or {}).items():
             if sid in order:
                 rounds[order[sid]] = [{"team": p.get("teamAlias"), "grade": p.get("grade"),
-                                       "auto": bool(p.get("isAutoPick"))} for p in (s or {}).get("picks") or []]
-        out = order.get(rec.get("eliminatedSlateId"))
-        if out is None and rec.get("livesRemaining") == 0:
-            out = next((r for r, ps in enumerate(rounds)
-                        if not ps or any(str(p["grade"]).lower() in LOSS for p in ps)), None)
+                                       "winning": p.get("winning"), "auto": bool(p.get("isAutoPick"))}
+                                      for p in (s or {}).get("picks") or []]
+        # The pick's own grade decides where an entry lost. Splash's eliminatedSlateId is only a
+        # fallback: survivor-repo measured it wrong for up to 14% of eliminated entries.
+        def lost(ps):
+            wins = [p["winning"] for p in ps if p["winning"] is not None]
+            return (any(str(p["grade"]).lower() in LOSS for p in ps)
+                    or (len(wins) == len(ps) and not any(wins)))
+        out = next((r for r, ps in enumerate(rounds) if ps and lost(ps)), None)
+        if out is None and (rec.get("livesRemaining") == 0 or rec.get("eliminatedSlateId")):
+            picked = [r for r, ps in enumerate(rounds) if ps]
+            after = (picked[-1] + 1) if picked else 0          # first round with no pick: ran out or skipped
+            out = after if after < len(slates) else order.get(rec.get("eliminatedSlateId"))
         entries.append({"entry_id": eid, "picks": rounds,
                         "eliminated_round": None if out is None else out + 1})
 
