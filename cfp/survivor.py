@@ -259,49 +259,51 @@ def best(node):
 
 
 # ---------------------------------------------------------------- the field
-def field_alive(br, n_field, planner_share, alpha, kappa):
-    """Expected field entries alive after each slate, per outcome: lam[s] (shape 16,16,4,2).
-
-    Uncalibrated for CFP. Two kinds of entry, each picking from its own unused live teams:
+def field_alive(br, n_field, mix, alpha=4, rounds=6):
+    """The field model. Uncalibrated for CFP. mix = [(kind, share of field, sharpness)]; every
+    entry picks from its own unused live teams:
       myopic  - weight = (chance its picks win this slate) ** alpha
-      planner - weight = (chance it survives the whole contest with that pick) ** kappa
-                (falls back to myopic when no pick can survive to the end)
-    Also returns first-round and chalk-quarterfinal pick shares per team."""
-    surv = Plan(br, np.stack([br.P * 0] * 4 + [br.P]))     # value = chance of surviving all four
-    lam = np.zeros((5, 16, 16, 4, 2))
-    lam[0] = n_field
-    own_r1, own_qf = np.zeros(12), np.zeros(12)
+      planner - weight = (chance it survives the whole contest with that pick) ** sharpness
+      sharp   - weight = (expected prize share with that pick, against this same field) ** sharpness
+                (found by repeated best reply; the sharp group is the average of the rounds)
+    planner and sharp fall back to myopic when no pick has any value.
 
-    def choose(opts, p_now, planner):
-        """opts: [(pick, plan value)]. Returns [(pick, probability)]."""
+    Returns expected field entries alive after each slate per outcome, in total (lam, shape
+    5,16,16,4,2) and by kind, plus pick shares and how entries end."""
+    surv = Plan(br, np.stack([br.P * 0] * 4 + [br.P]))     # value = chance of surviving all four
+    zero = [np.zeros((16, 16, 4, 2), dtype=int)] * 4
+
+    def choose(opts, p_now, power):
         if not opts:
             return []
-        w = [v ** kappa for _, v in opts] if planner else [0.0]
+        w = [max(v, 0.0) ** power for _, v in opts] if power else [0.0]
         if sum(w) <= 0:
             w = [math.prod(p_now[t] for t in (o if isinstance(o, tuple) else (o,))) ** alpha for o, _ in opts]
         tot = sum(w)
         return [(o, x / tot) for (o, _), x in zip(opts, w)]
 
-    for planner, share in [(True, planner_share), (False, 1 - planner_share)]:
-        if share <= 0:
-            continue
-        start = choose(surv.first()[0], br.p_r, planner)
-        for (a, b), p in start:
-            own_r1[a] += share * p
-            own_r1[b] += share * p
+    def run(plan, power, share):
+        """One kind of entry, as a share of the field. power=None means myopic."""
+        lam = np.zeros((5, 16, 16, 4, 2))
+        lam[0] = share
+        o1, oq, ran_out = np.zeros(12), np.zeros(12), 0.0
+        start = choose(plan.first()[0], br.p_r, power)
+        for (x, y), p in start:
+            o1[x] += share * p
+            o1[y] += share * p
         for r in range(16):
             w1 = set(br.w1[r])
             alive = {}
             for pair, p in start:
                 if set(pair) <= w1:
                     alive[frozenset(pair)] = alive.get(frozenset(pair), 0) + share * p
-            lam[1, r] += n_field * sum(alive.values())
+            lam[1, r] += sum(alive.values())
             after_q = {}
             for used, mass in alive.items():
-                for pair, p in choose(surv.quarter(r, used)[0], br.p_q[r], planner):
+                for pair, p in choose(plan.quarter(r, used)[0], br.p_q[r], power):
                     if r == 15:
-                        own_qf[pair[0]] += mass * p
-                        own_qf[pair[1]] += mass * p
+                        oq[pair[0]] += mass * p
+                        oq[pair[1]] += mass * p
                     for q in range(16):
                         if set(pair) <= set(br.w2[r, q]):
                             live = {t for g in br.sf[r, q] for t in g}
@@ -309,18 +311,59 @@ def field_alive(br, n_field, planner_share, alpha, kappa):
                             after_q[k] = after_q.get(k, 0) + mass * p
             after_s = {}
             for (q, used), mass in after_q.items():
-                lam[2, r, q] += n_field * mass
-                for t, p in choose(surv.semi(r, q, used)[0], br.p_s[r, q], planner):
+                lam[2, r, q] += mass
+                picks = choose(plan.semi(r, q, used)[0], br.p_s[r, q], power)
+                if not picks:
+                    ran_out += mass * br.P[r, q].sum()
+                for t, p in picks:
                     for sx in range(4):
                         if t in br.w3[r, q, sx]:
                             k = (q, sx, (used | {t}) & set(br.w3[r, q, sx]))
                             after_s[k] = after_s.get(k, 0) + mass * p
             for (q, sx, used), mass in after_s.items():
-                lam[3, r, q, sx] += n_field * mass
-                a, b = br.w3[r, q, sx]
-                for t, p in choose(surv.final(r, q, sx, used)[0], br.p_f[r, q, sx], planner):
-                    lam[4, r, q, sx, 1 if t == a else 0] += n_field * mass * p
-    return lam, own_r1, own_qf / max(own_qf.sum() / 2, 1e-12)
+                lam[3, r, q, sx] += mass
+                x, y = br.w3[r, q, sx]
+                picks = choose(plan.final(r, q, sx, used)[0], br.p_f[r, q, sx], power)
+                if not picks:
+                    ran_out += mass * br.P[r, q, sx].sum()
+                for t, p in picks:
+                    lam[4, r, q, sx, 1 if t == x else 0] += mass * p
+        return {"lam": lam * n_field, "o1": o1, "oq": oq, "ran_out": ran_out}
+
+    parts = {}
+    for kind, share, power in mix:
+        if share > 0:                       # sharp entries start as planners
+            parts[kind] = run(surv, None if kind == "myopic" else power, share)
+    for kind, share, power in mix:
+        if kind != "sharp" or share <= 0:
+            continue
+        hist = []
+        for _ in range(rounds):
+            lam = sum(x["lam"] for x in parts.values())
+            hist.append(run(Plan(br, br.P * Payout(lam, 1).marginal(zero)), power, share))
+            parts[kind] = {k: sum(h[k] for h in hist) / len(hist) for k in hist[0]}
+    lam = sum(x["lam"] for x in parts.values())
+    oq = sum(x["oq"] for x in parts.values())
+    reach_sf = float((br.P * lam[2]).sum()) / n_field
+    ran = sum(x["ran_out"] for x in parts.values())
+    return {"lam": lam, "by_kind": {k: x["lam"] for k, x in parts.items()}, "n": n_field,
+            "own_r1": sum(x["o1"] for x in parts.values()), "own_qf": oq / max(oq.sum() / 2, 1e-12),
+            "ran_out_all": ran, "ran_out_late": ran / reach_sf}
+
+
+def field_equity(br, f):
+    """Prize share per entry for each kind of field entry (no entries of ours in the pool).
+    Winners are the survivors of the last slate anyone survived; within them each kind holds
+    its share of the head count. The kinds' totals add up to the whole prize."""
+    lam = f["lam"]
+    out = {}
+    for kind, lk in f["by_kind"].items():
+        tot = (1 - np.exp(-lam[4])) * lk[4] / np.maximum(lam[4], 1e-300)
+        for s in (3, 2, 1, 0):
+            died, died_k = lam[s] - lam[s + 1], lk[s] - lk[s + 1]
+            tot = tot + np.exp(-lam[s + 1]) * (1 - np.exp(-died)) * died_k / np.maximum(died, 1e-300)
+        out[kind] = float((br.P * tot).sum()) / float(lk[0].flat[0])
+    return out
 
 
 # ---------------------------------------------------------------- payout
@@ -399,16 +442,21 @@ def solve_book(br, pay, pairs, prize, sweeps=4):
 
 
 # ---------------------------------------------------------------- report
-# Field scenarios: (label, entries multiplier, planner share, alpha, kappa). All are guesses.
-SCENARIOS = [("base", 1.0, 0.40, 4, 2), ("naive field", 1.0, 0.15, 4, 2), ("sharp field", 1.0, 0.80, 4, 6),
-             ("spread-out field", 1.0, 0.40, 2, 1), ("contest fills", None, 0.40, 4, 2)]
+# Field scenarios: all guesses. (kind, share of field, sharpness); see field_alive.
+FIELDS = {
+    "naive":     [("myopic", 0.85, 0), ("planner", 0.15, 2)],
+    "base":      [("myopic", 0.60, 0), ("planner", 0.40, 2)],
+    "30% sharp": [("myopic", 0.30, 0), ("planner", 0.40, 3), ("sharp", 0.30, 4)],
+    "60% sharp": [("myopic", 0.15, 0), ("planner", 0.25, 3), ("sharp", 0.60, 4)],
+}
+SEARCH = ["base", "30% sharp"]      # fields the book search is run under
 CAP = 3704
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kalshi", nargs="?")
-    ap.add_argument("--field", type=int, default=2500, help="field entries at lock, not counting ours")
+    ap.add_argument("--field", type=int, default=1778, help="field entries at lock, not counting ours")
     ap.add_argument("--prize", type=float, default=500040.0)
     ap.add_argument("--entries", type=int, default=4)
     a = ap.parse_args()
@@ -418,12 +466,16 @@ def main():
     s, h, fit = fit_strengths(obs)
     br = Bracket(s, h)
     name = lambda pair: "+".join(ab[t] for t in pair)
+    zero = [np.zeros((16, 16, 4, 2), dtype=int)] * 4
+    full = CAP - a.entries
     out = []
     w = out.append
 
     w(f"# CFP survivor plan, prices {path.stem[7:]}\n")
-    w(f"Field assumed: {a.field:,} entries plus our {a.entries}. Prize ${a.prize:,.0f}, winner-take-all. "
-      f"Average entry is worth ${a.prize / (a.field + a.entries):,.0f} against a ${FEE:.0f} fee.\n")
+    w(f"Prize ${a.prize:,.0f}, winner-take-all, ${FEE:.0f} an entry. The average entry is worth "
+      f"${a.prize / (a.field + a.entries):,.0f} at {a.field:,} field entries and "
+      f"${a.prize / CAP:,.0f} if the contest fills ({CAP:,}). **Every EV below is a multiple of the average "
+      f"entry (1.0x = average).** Multiply by those dollar figures to price it.\n")
 
     # 1. prices
     w("## 1. Kalshi against the one-strength fit (chance, %)\n")
@@ -441,81 +493,115 @@ def main():
     worst = max((abs(fit[k] - obs[k]), k) for k in obs)
     w(f"\nLargest disagreement: {ab[worst[1][1]]} {worst[1][0]}, {100 * worst[0]:.1f} points. "
       f"First-round host edge in the fit: {h:+.2f} (log-odds).\n")
-    adv = br.advance()
     w("First-round games (fit): " + "; ".join(
         f"{ab[x]} {100 * br.p_r[x]:.0f}% v {ab[y]}" for x, y in R1_GAMES) + ".\n")
 
-    # 2-3. field + single-entry ranking under each scenario
-    rank, fields = {}, {}
-    for label, mult, ps, al, ka in SCENARIOS:
-        n = CAP - a.entries if mult is None else int(a.field * mult)
-        lam, o1, oq = field_alive(br, n, ps, al, ka)
-        fields[label] = (lam, o1, oq, n)
-        zero = [np.zeros((16, 16, 4, 2), dtype=int)] * 4
-        for clause in (True, False):
-            pay = Payout(lam, 1, clause)
-            opts, _ = Plan(br, br.P * pay.marginal(zero)).first()
-            rank[label, clause] = {pair: a.prize * v for pair, v in opts}
-    lam, o1, oq, n = fields["base"]
-    w("## 2. Field model (uncalibrated for CFP: a guess from price, not from past CFP pools)\n")
-    w("| | " + " | ".join(ab[4:]) + " |\n|---|" + "---|" * 8)
-    for label in fields:
-        w(f"| R1 pick share, {label} | " + " | ".join(f"{100 * x:.0f}%" for x in fields[label][1][4:]) + " |")
-    w("\nBase field, expected entries alive after each slate: " + ", ".join(
-        f"{nm} {float((br.P * lam[i]).sum()):,.0f}" for i, nm in [(1, "R1"), (2, "QF"), (3, "SF"), (4, "final")])
-      + f". Chance no field entry survives the final: {100 * float((br.P * np.exp(-lam[4])).sum()):.0f}% "
-      "(most run out of unused teams), which is when the all-die split pays.\n")
+    # 2. field scenarios and how they compare with past pools
+    cols = [(label, a.field) for label in FIELDS] + [(label, full) for label in SEARCH]
+    head = [f"{label}{' (full)' if n == full else ''}" for label, n in cols]
+    fields = {(label, n): field_alive(br, n, FIELDS[label]) for label, n in cols}
+    w("## 2. Field scenarios (uncalibrated for CFP)\n")
+    w("Myopic entries take this slate's favourites. Planners keep a path to the end alive. Sharp entries "
+      "also chase prize share against this same field. The last columns check each field against itself: "
+      "the kinds' prize shares add up to the whole prize.\n")
+    w("| field | " + " | ".join(ab[4:]) + " | ran out of teams, all entries | ran out, of those reaching SF | "
+      "no one survives final | final survivors per 1,000 | value of a field entry by kind (x average) | sum |")
+    w("|---|" + "---|" * 14)
+    for label in FIELDS:
+        f = fields[label, a.field]
+        eq = field_equity(br, f)
+        tot = sum(eq[k] * float(f["by_kind"][k][0].flat[0]) for k in eq)
+        w(f"| {label} | " + " | ".join(f"{100 * x:.0f}%" for x in f["own_r1"][4:])
+          + f" | {100 * f['ran_out_all']:.0f}% | {100 * f['ran_out_late']:.0f}% | "
+          f"{100 * float((br.P * np.exp(-f['lam'][4])).sum()):.0f}% | "
+          f"{1000 * float((br.P * f['lam'][4]).sum()) / f['n']:.1f} | "
+          + ", ".join(f"{k} {v * f['n']:.2f}" for k, v in eq.items()) + f" | {100 * tot:.1f}% |")
+    w("\nPast pools (survivor science, Part 6; none is a CFP pool and the formats differ): NFL-playoff pools "
+      "had a wall of 65-67% and 11-16 winners from 2,223 entries (5-7 per 1,000); knockout-only pools 62-74% "
+      "and 4-11 per 1,000. The wall there counts entries forced onto coin flips as well as entries with no "
+      "legal pick, so my 'ran out' columns undercount it and the two are not like for like.\n")
 
-    # single-entry table with TIE / CLOSE from the spread across scenarios
-    base = rank["base", True]
-    top = max(base, key=base.get)
-    rel = {p: [1 - rank[l, True][p] / max(rank[l, True].values()) for l, *_ in SCENARIOS] for p in base}
+    # 3. single entry
+    rank = {}
+    for key, f in fields.items():
+        opts, _ = Plan(br, br.P * Payout(f["lam"], 1).marginal(zero)).first()
+        rank[key] = {pair: v * (f["n"] + 1) for pair, v in opts}
+    noclause = {pair: v * (a.field + 1) for pair, v in Plan(
+        br, br.P * Payout(fields["base", a.field]["lam"], 1, False).marginal(zero)).first()[0]}
+    base = rank["base", a.field]
+    order = sorted(base, key=lambda p: -np.mean([rank[k][p] / max(rank[k].values()) for k in cols]))
+    rel = {p: [1 - rank[k][p] / max(rank[k].values()) for k in cols] for p in base}
     surv = dict(Plan(br, np.stack([br.P * 0] * 4 + [br.P])).first()[0])
-    w("## 3. One entry: every first-round pair, best continuation behind it\n")
-    w("EV is expected prize dollars for one $150 entry. TIE / CLOSE: the gap to the top pair, averaged over the "
-      "five field scenarios, is within 1 / 2 standard deviations of that gap across scenarios (the numbers are "
-      "computed exactly, so the field guess is the only noise).\n")
-    w("| pair | both win R1 | EV base | of which all-die split | "
-      + " | ".join(l for l, *_ in SCENARIOS[1:]) + " | max survival | label |")
-    w("|---|---|---|---|" + "---|" * (len(SCENARIOS) - 1) + "---|---|")
-    for p in sorted(base, key=base.get, reverse=True):
-        g, sd = float(np.mean(rel[p])), float(np.std(rel[p]))
-        lab = "TOP" if p == top else "TIE" if g <= sd else "CLOSE" if g <= 2 * sd else ""
-        w(f"| {name(p)} | {100 * br.p_r[p[0]] * br.p_r[p[1]]:.0f}% | ${base[p]:,.0f} | "
-          f"${base[p] - rank['base', False][p]:,.0f} | "
-          + " | ".join(f"${rank[l, True][p]:,.0f}" for l, *_ in SCENARIOS[1:])
-          + f" | {100 * surv[p]:.1f}% | {lab} |")
+    w("## 3. One entry: every first-round pair, best continuation behind it (x average entry)\n")
+    w("Sorted by the average rank across the field scenarios. TIE / CLOSE: the gap to the first row, averaged "
+      "over the scenarios, is within 1 / 2 standard deviations of that gap across scenarios. The numbers are "
+      "computed exactly, so the field guess is the only noise.\n")
+    w("| pair | both win R1 | " + " | ".join(head) + " | base without the all-die split | max survival | label |")
+    w("|---|---|" + "---|" * len(cols) + "---|---|---|")
+    for i, p in enumerate(order):
+        g = float(np.mean(rel[p]) - np.mean(rel[order[0]]))
+        sd = float(np.std(np.array(rel[p]) - np.array(rel[order[0]])))
+        lab = "TOP" if i == 0 else "TIE" if g <= sd else "CLOSE" if g <= 2 * sd else ""
+        w(f"| {name(p)} | {100 * br.p_r[p[0]] * br.p_r[p[1]]:.0f}% | "
+          + " | ".join(f"{rank[k][p]:.1f}" for k in cols)
+          + f" | {noclause[p]:.1f} | {100 * surv[p]:.1f}% | {lab} |")
+    w("\nFirst choice by field: " + "; ".join(
+        f"{hd} {name(max(rank[k], key=rank[k].get))}" for hd, k in zip(head, cols)) + ".\n")
 
     # 4. our entries together
-    pay = Payout(lam, a.entries)
-    cands = sorted(base, key=base.get, reverse=True)[:10]
-    half = a.entries // 2
-    top3 = lambda sets: sorted((solve_book(br, pay, list(ps), a.prize) for ps in sets),
-                               key=lambda b: -b["ev"])[:3]
-    ranked = {
-        "all identical": top3([p] * a.entries for p in cands),
-        "2 sets of twins": top3([p] * half + [q] * (a.entries - half) for p, q in itertools.combinations(cands, 2)),
-        "all distinct": top3(itertools.combinations(cands, a.entries)),
-    }
-    books = {label: bs[0] for label, bs in ranked.items()}
-    w(f"\n## 4. Our {a.entries} entries priced together (base field)\n")
+    n_e, half = a.entries, a.entries // 2
+    cands = order[:10]
+    pays = {k: Payout(f["lam"], n_e) for k, f in fields.items()}
+    mult = lambda b, k: b["ev"] / a.prize * (fields[k]["n"] + n_e) / n_e
+
+    def clones(pay):
+        """All entries identical on every pick, never splitting."""
+        MP = br.P * np.stack([pay.share([n_e * (s < d) * np.ones((16, 16, 4, 2), dtype=int) for s in range(4)])
+                              for d in range(5)])
+        plan = Plan(br, MP)
+        pair = max(plan.first()[0], key=lambda o: o[1])[0]
+        d, picks = plan.slates_survived(pair)
+        A = alive_counts([d] * n_e)
+        return {"pairs": [pair] * n_e, "ev": a.prize * float((br.P * pay.share(A)).sum()), "ds": [d] * n_e,
+                "plans": [picks] * n_e, "survive": float((br.P * (A[3] > 0)).sum()),
+                "alone": float((br.P * (A[3] > 0) * pay.alone).sum())}
+
+    w(f"## 4. Our {n_e} entries priced together (x average entry, per entry)\n")
     w("First-round pairs are fixed by the structure; later picks are each entry's best reply to the others, "
-      "so twins split later only where splitting pays. Searched over the top 10 single-entry pairs; the best three of each structure are shown.\n")
-    w("| structure | first-round pairs | EV (all entries) | net of fees | any of ours wins a share | wins it alone | "
-      + " | ".join(l for l, *_ in SCENARIOS[1:]) + " |")
-    w("|---|---|---|---|---|---|" + "---|" * (len(SCENARIOS) - 1))
-    for label, b in [(label, b) for label, bs in ranked.items() for b in bs]:
-        other = []
-        for l, *_ in SCENARIOS[1:]:
-            other.append(solve_book(br, Payout(fields[l][0], a.entries), b["pairs"], a.prize)["ev"])
-        w(f"| {label} | {', '.join(name(p) for p in b['pairs'])} | ${b['ev']:,.0f} | "
-          f"${b['ev'] - FEE * a.entries:,.0f} | {100 * b['survive']:.1f}% | {100 * b['alone']:.2f}% | "
-          + " | ".join(f"${x:,.0f}" for x in other) + " |")
-    w("\n'Any of ours wins a share' counts surviving the final only; the all-die split adds to EV on top.\n")
+      "so entries that start identical split later only where splitting pays. 'Clones' never split. Searched "
+      "over the top 10 pairs of section 3, once under each of two fields; the best two of each structure are "
+      "shown, then priced under every field.\n")
+    w("| searched under | structure | first-round pairs | " + " | ".join(head)
+      + " | any of ours survives the final | wins it alone |")
+    w("|---|---|---|" + "---|" * len(cols) + "---|---|")
+    best_books = {}
+    for label in SEARCH:
+        key = (label, a.field)
+        top = lambda sets: sorted((solve_book(br, pays[key], list(ps), a.prize) for ps in sets),
+                                  key=lambda b: -b["ev"])[:2]
+        ranked = {
+            "clones (never split)": [clones(pays[key])],
+            "all identical": top([p] * n_e for p in cands),
+            "2 sets of twins": top([p] * half + [q] * (n_e - half) for p, q in itertools.combinations(cands, 2)),
+            "all distinct": top(itertools.combinations(cands, n_e)),
+        }
+        for struct, bs in ranked.items():
+            best_books[label, struct] = bs[0]
+            for b in bs:
+                evs = [mult(b, k) if k == key else
+                       mult(solve_book(br, pays[k], b["pairs"], a.prize), k) for k in cols]
+                if struct.startswith("clones"):
+                    evs = [mult(b, k) if k == key else float("nan") for k in cols]
+                w(f"| {label} | {struct} | {', '.join(name(p) for p in b['pairs'])} | "
+                  + " | ".join("" if x != x else f"{x:.1f}" for x in evs)
+                  + f" | {100 * b['survive']:.1f}% | {100 * b['alone']:.2f}% |")
+    w("\n'Any of ours survives the final' and 'wins it alone' are under the field the book was searched in.\n")
 
     # the plan behind each structure, down the likeliest branch where the entry is still alive
-    for label, b in books.items():
-        w(f"### Plan: {label}\n")
+    for (label, struct), b in best_books.items():
+        if struct.startswith("clones"):
+            continue
+        w(f"### Plan: {struct}, searched under the {label} field\n")
         for i, (picks, d) in enumerate(zip(b["plans"], b["ds"])):
             r = max((r for r in range(16) if (r,) in picks), key=lambda r: br.P[r].sum())
             line = f"- Entry {i + 1}: R1 {name(picks[()])}. If R1 winners are {name(br.w1[r])}: QF {name(picks[r,])}."

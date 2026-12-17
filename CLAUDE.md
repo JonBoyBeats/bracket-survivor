@@ -18,7 +18,7 @@ inside this repo, and Jon's word in chat beats both.
 
 ## How it runs
 - By hand, in this chat: `python cfp/pull_kalshi.py` then
-  `python cfp/survivor.py --field <entries at lock>`. Needs `numpy` and `scipy`.
+  `python cfp/survivor.py --field <entries at lock>` (about a minute). Needs `numpy` and `scipy`.
 - Nothing is scheduled. Output is the report file and the chat.
 
 ## Connected to
