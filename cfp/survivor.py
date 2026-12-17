@@ -286,7 +286,7 @@ def field_alive(br, n_field, mix, alpha=4, rounds=6):
         """One kind of entry, as a share of the field. power=None means myopic."""
         lam = np.zeros((5, 16, 16, 4, 2))
         lam[0] = share
-        o1, oq, ran_out = np.zeros(12), np.zeros(12), 0.0
+        o1, oq, ran_sf, ran_f = np.zeros(12), np.zeros(12), 0.0, 0.0
         start = choose(plan.first()[0], br.p_r, power)
         for (x, y), p in start:
             o1[x] += share * p
@@ -314,7 +314,7 @@ def field_alive(br, n_field, mix, alpha=4, rounds=6):
                 lam[2, r, q] += mass
                 picks = choose(plan.semi(r, q, used)[0], br.p_s[r, q], power)
                 if not picks:
-                    ran_out += mass * br.P[r, q].sum()
+                    ran_sf += mass * br.P[r, q].sum()
                 for t, p in picks:
                     for sx in range(4):
                         if t in br.w3[r, q, sx]:
@@ -325,10 +325,11 @@ def field_alive(br, n_field, mix, alpha=4, rounds=6):
                 x, y = br.w3[r, q, sx]
                 picks = choose(plan.final(r, q, sx, used)[0], br.p_f[r, q, sx], power)
                 if not picks:
-                    ran_out += mass * br.P[r, q, sx].sum()
+                    ran_f += mass * br.P[r, q, sx].sum()
                 for t, p in picks:
                     lam[4, r, q, sx, 1 if t == x else 0] += mass * p
-        return {"lam": lam * n_field, "o1": o1, "oq": oq, "ran_out": ran_out}
+        pairs = {pair: share * p for pair, p in start}
+        return {"lam": lam * n_field, "o1": o1, "oq": oq, "ran_sf": ran_sf, "ran_f": ran_f, "pairs": pairs}
 
     parts = {}
     for kind, share, power in mix:
@@ -341,14 +342,22 @@ def field_alive(br, n_field, mix, alpha=4, rounds=6):
         for _ in range(rounds):
             lam = sum(x["lam"] for x in parts.values())
             hist.append(run(Plan(br, br.P * Payout(lam, 1).marginal(zero)), power, share))
-            parts[kind] = {k: sum(h[k] for h in hist) / len(hist) for k in hist[0]}
+            parts[kind] = {k: sum(h[k] for h in hist) / len(hist) for k in hist[0] if k != "pairs"}
+            parts[kind]["pairs"] = {pr: sum(h["pairs"][pr] for h in hist) / len(hist) for pr in hist[0]["pairs"]}
     lam = sum(x["lam"] for x in parts.values())
     oq = sum(x["oq"] for x in parts.values())
     reach_sf = float((br.P * lam[2]).sum()) / n_field
-    ran = sum(x["ran_out"] for x in parts.values())
+    reach_f = float((br.P * lam[3]).sum()) / n_field
+    ran_sf, ran_f = (sum(x[k] for x in parts.values()) for k in ("ran_sf", "ran_f"))
+    ran = ran_sf + ran_f
+    pairs = {}
+    for x in parts.values():
+        for pr, v in x["pairs"].items():
+            pairs[pr] = pairs.get(pr, 0) + v
     return {"lam": lam, "by_kind": {k: x["lam"] for k, x in parts.items()}, "n": n_field,
             "own_r1": sum(x["o1"] for x in parts.values()), "own_qf": oq / max(oq.sum() / 2, 1e-12),
-            "ran_out_all": ran, "ran_out_late": ran / reach_sf}
+            "ran_out_all": ran, "ran_out_late": ran / reach_sf, "pairs": pairs,
+            "no_pick_sf": ran_sf / reach_sf, "no_pick_final": ran_f / reach_f}
 
 
 def field_equity(br, f):
@@ -449,7 +458,7 @@ FIELDS = {
     "30% sharp": [("myopic", 0.30, 0), ("planner", 0.40, 3), ("sharp", 0.30, 4)],
     "60% sharp": [("myopic", 0.15, 0), ("planner", 0.25, 3), ("sharp", 0.60, 4)],
 }
-SEARCH = ["base", "30% sharp"]      # fields the book search is run under
+SEARCH = ["60% sharp", "30% sharp"]  # fields the book search is run under; 60% sharp is the calibrated one
 CAP = 3704
 
 
@@ -504,22 +513,27 @@ def main():
     w("Myopic entries take this slate's favourites. Planners keep a path to the end alive. Sharp entries "
       "also chase prize share against this same field. The last columns check each field against itself: "
       "the kinds' prize shares add up to the whole prize.\n")
-    w("| field | " + " | ".join(ab[4:]) + " | ran out of teams, all entries | ran out, of those reaching SF | "
+    w("| field | " + " | ".join(ab[4:]) + " | top pair | no pick at SF | no pick at final | "
       "no one survives final | final survivors per 1,000 | value of a field entry by kind (x average) | sum |")
-    w("|---|" + "---|" * 14)
+    w("|---|" + "---|" * 15)
     for label in FIELDS:
         f = fields[label, a.field]
         eq = field_equity(br, f)
         tot = sum(eq[k] * float(f["by_kind"][k][0].flat[0]) for k in eq)
         w(f"| {label} | " + " | ".join(f"{100 * x:.0f}%" for x in f["own_r1"][4:])
-          + f" | {100 * f['ran_out_all']:.0f}% | {100 * f['ran_out_late']:.0f}% | "
+          + f" | {100 * max(f['pairs'].values()):.0f}% | {100 * f['no_pick_sf']:.0f}% | "
+          f"{100 * f['no_pick_final']:.0f}% | "
           f"{100 * float((br.P * np.exp(-f['lam'][4])).sum()):.0f}% | "
           f"{1000 * float((br.P * f['lam'][4]).sum()) / f['n']:.1f} | "
           + ", ".join(f"{k} {v * f['n']:.2f}" for k, v in eq.items()) + f" | {100 * tot:.1f}% |")
-    w("\nPast pools (survivor science, Part 6; none is a CFP pool and the formats differ): NFL-playoff pools "
-      "had a wall of 65-67% and 11-16 winners from 2,223 entries (5-7 per 1,000); knockout-only pools 62-74% "
-      "and 4-11 per 1,000. The wall there counts entries forced onto coin flips as well as entries with no "
-      "legal pick, so my 'ran out' columns undercount it and the two are not like for like.\n")
+    w("\n'No pick' = share of entries still alive going into that slate that have no unused live team.\n")
+    w("**Calibration (pulled 12-17, data/past/).** The two January 2026 NFL playoff pools on Splash have this "
+      "contest's exact shape (pick 2, pick 2, pick 1, pick 1; 2,223 entries each). In them: the most-picked "
+      "first-round team had 29-30%, the most-picked pair 7%, 7% had no pick at the semifinal slate, 65-67% had "
+      "no pick at the final, and 11 and 16 entries survived the final (5-7 per 1,000). No all-die split "
+      "happened. The **60% sharp** field is the closest match on the no-pick rates; real fields spread their "
+      "first-round picks even wider than it does. Those pools are one set of results in another sport, so "
+      "this is a pointer, not a fit.\n")
 
     # 3. single entry
     rank = {}
