@@ -137,8 +137,8 @@ def pull(contest):
         # fallback: survivor-repo measured it wrong for up to 14% of eliminated entries.
         def lost(ps):
             wins = [p["winning"] for p in ps if p["winning"] is not None]
-            return (any(str(p["grade"]).lower() in LOSS for p in ps)
-                    or (len(wins) == len(ps) and not any(wins)))
+            # one wrong pick loses the round, on a double-pick round too
+            return any(str(p["grade"]).lower() in LOSS for p in ps) or any(w is False for w in wins)
         out = next((r for r, ps in enumerate(rounds) if ps and lost(ps)), None)
         if out is None and (rec.get("livesRemaining") == 0 or rec.get("eliminatedSlateId")):
             picked = [r for r, ps in enumerate(rounds) if ps]
